@@ -165,6 +165,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
+const BACKS_MOST: usize = 64;
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -277,7 +278,22 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            // The last recording reference is gone: a worker cannot still
+            // translate it, and a submitted recording has moved its host
+            // lists and resources into Detached. An abandoned recording
+            // never reaches the GPU. Keep only an empty CPU-side wrapper.
+            let mut back = unsafe { Box::from_raw(inner.back as *mut List) };
+            back.host = None;
+            back.earlier.clear();
+            back.gate.clear();
+            held(&back.uploads).clear();
+            *held(&back.state) = Default::default();
+            held(&super::VALUE_WAITS).retain(|&(list, _)| list != inner.back);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_MOST {
+                backs.push(Box::into_raw(back) as usize);
+            }
+            // Overflow wrappers are freed, not just removed from the pool.
         }
     }
 }
@@ -292,16 +308,14 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// An empty backing wrapper; its first Reset acquires a host list.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_back(kind)).cast_const().cast()
 }
 
 fn start() {

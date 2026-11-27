@@ -871,8 +871,7 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// About host lists, for the memory line: lists made by the host since the
-/// start; preludes made (a list's second allocator and list, made when it
-/// first needs one, [`lazy_prelude`]); and, in diagnostics builds, the
+/// start; preludes made (a pooled second allocator and list, made when needed); and, in diagnostics builds, the
 /// bytes the process's private memory grew by while lists were being made
 /// (what a list costs: host objects with the driver's command memory; 631
 /// lists were alive in run 65, each with a prelude it may never use).
@@ -1346,9 +1345,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// The list that runs those transitions just before this one. Borrowed
+    /// only when needed and kept until this recording is safe to reset.
+    prelude: Mutex<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1390,15 +1389,18 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-/// Whether a host list's prelude is made when the list first needs one. A
-/// prelude runs the texture transitions and twin copies a list needs before
-/// it; lists that name no texture never have one, and every host list was
-/// made with one all the same: twice the host objects per list, for the
-/// title's 630 lists and for every list made anew.
-/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
-fn lazy_prelude() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+/// Idle state-transition preludes, shared by host lists on the singleton
+/// host device. Keep the pair together; never return it while its GPU work
+/// is in flight. Bound idle allocators to avoid AMD/WDDM kernel exhaustion.
+const PRELUDE_POOL_MOST: usize = 128;
+static PRELUDE_POOL: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+fn give_prelude(prelude: Prelude) {
+    let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < PRELUDE_POOL_MOST {
+        pool.push(prelude);
+    }
+    // An excess pair drops instead of retaining another command allocator.
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -3441,7 +3443,7 @@ pub(crate) fn settle_for_fence() {
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(bury_lag().min(4) as usize);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -4265,6 +4267,12 @@ impl Host {
         }
     }
 
+    /// Borrow a completed prelude, or create one if none is idle.
+    fn borrow_prelude(&self) -> Option<Prelude> {
+        let idle = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        idle.or_else(|| self.make_prelude())
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
@@ -4277,10 +4285,6 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
-            }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -4311,7 +4315,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
-                prelude,
+                prelude: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -6597,6 +6601,12 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // The caller has established completion of this recording. Only
+        // now may another host list borrow and reset its prelude.
+        let prelude = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(prelude) = prelude {
+            give_prelude(prelude);
+        }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7016,11 +7026,11 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let mut prelude = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if prelude.is_none() {
+            *prelude = host().and_then(|h| h.borrow_prelude());
+        }
+        let Some((allocator, list)) = prelude.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited

@@ -708,10 +708,10 @@ const FORCED: usize = 9;
 const JOINED: usize = 10;
 
 /// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`VICTORY_SUBMIT_DEPTH`; 32 by default to bound allocator pressure).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(32).max(1))
 }
 
 /// How many presents may be in the line when a present call returns

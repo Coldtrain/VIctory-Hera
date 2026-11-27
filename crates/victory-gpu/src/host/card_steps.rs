@@ -603,6 +603,7 @@ struct Own {
 unsafe impl Send for Own {}
 
 /// Those that have landed: closed, their steps dropped.
+const POOL_MOST: usize = 8;
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
@@ -642,7 +643,12 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        // This version returns step lists directly after GPU completion
+        // (there is no extra cool-down queue). Drop excess idle allocators.
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < POOL_MOST {
+            pool.push(self.own);
+        }
     }
 }
 
